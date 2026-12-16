@@ -1,6 +1,6 @@
 {
   "name": "codex-my-answers",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A Codex CLI sidebar for reviewing questions, replies and unread answers in the current session.",
   "author": {
     "name": "Aragorn2046"

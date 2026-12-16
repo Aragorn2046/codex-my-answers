@@ -8,9 +8,11 @@ import sys
 import termios
 import time
 import tty
+from typing import NamedTuple
 import unicodedata as ud
 
 from .session import Answer, Reader
+
 
 def cells(value):
     """Yield terminal clusters and widths, including emoji and combining marks."""
@@ -110,17 +112,39 @@ def wrap(value, limit):
 
 KEYS = {
     b"j": "down", b"k": "up", b"e": "open", b"\r": "open", b"\n": "open", b"m": "m",
+    b"d": "hide", b"D": "hide", b"u": "undo", b"U": "undo", b"M": "seen_all",
     b"\x1b[A": "up", b"\x1b[B": "down", b"\x1bOA": "up", b"\x1bOB": "down",
     b"\x1b[5~": "pageup", b"\x1b[6~": "pagedown",
 }
 INPUT_CSI = re.compile(rb"\x1b[\[O][0-?]*[ -/]*[@-~]")
+MOUSE = re.compile(rb"\x1b\[<([0-9]{1,3});([1-9][0-9]{0,5});([1-9][0-9]{0,5})([Mm])")
+CSI_END = re.compile(rb"[@-~]")
+OSC_END = re.compile(rb"\x1b\\|\x07")
+CONTROL_END = re.compile(rb"\x1b\\")
+ACCENT_COLORS = (74, 75, 81, 75, 74)
+MOTION_INTERVAL = .3
+
+
+class Mouse(NamedTuple):
+    kind: str
+    x: int = 0
+    y: int = 0
+
+
+class Hit(NamedTuple):
+    first: int
+    last: int
+    action: str
+    target: int | None = None
 
 
 class Keys:
     def __init__(self):
         self.pending = b""
-        self.deadline = 0
+        self.deadline = None
         self.pasting = False
+        self.control_end = None
+        self.discard_csi = False
 
     def feed(self, data, now):
         self.pending += data
@@ -134,20 +158,53 @@ class Keys:
                 self.pending = self.pending[end + 6:]
                 self.pasting = False
                 continue
+            if self.control_end:
+                end = self.control_end.search(self.pending)
+                if end is None:
+                    self.pending = self.pending[-1:]
+                    break
+                self.pending = self.pending[end.end():]
+                self.control_end = None
+                continue
+            if self.discard_csi:
+                end = CSI_END.search(self.pending)
+                self.pending = self.pending[end.end():] if end else b""
+                self.discard_csi = end is None
+                continue
+            if self.pending[0] == 0x9B:
+                self.pending = self.pending[1:]
+                self.discard_csi = True
+                continue
             if self.pending[0] != 27:
                 token, self.pending = self.pending[:1], self.pending[1:]
+            elif self.pending[1:2] in (b"]", b"P", b"^", b"_", b"X"):
+                self.control_end = OSC_END if self.pending[1:2] == b"]" else CONTROL_END
+                self.pending = self.pending[2:]
+                continue
+            elif self.pending.startswith(b"\x1b[M"):
+                if len(self.pending) < 6:
+                    break
+                self.pending = self.pending[6:]
+                result.append(Mouse("cancel"))
+                continue
             elif match := INPUT_CSI.match(self.pending):
                 token = match[0]
                 self.pending = self.pending[len(token):]
                 if token == b"\x1b[200~":
                     self.pasting = True
-            elif len(self.pending) == 1 or self.pending[1:2] in (b"[", b"O"):
-                if data:
+                elif token.startswith(b"\x1b[<"):
+                    result.append(self.mouse(token))
+            elif self.pending[1:2] in (b"[", b"O"):
+                if len(self.pending) > 128:
+                    self.pending = b""
+                    self.discard_csi = True
+                break
+            elif len(self.pending) == 1:
+                if data or self.deadline is None:
                     self.deadline = now + .045
                 if now < self.deadline:
                     break
-                if self.pending == b"\x1b":
-                    result.append("escape")
+                result.append("escape")
                 self.pending = b""
                 break
             else:
@@ -155,48 +212,38 @@ class Keys:
                 continue
             if token in KEYS:
                 result.append(KEYS[token])
+        if self.pending != b"\x1b" or self.control_end or self.pasting:
+            self.deadline = None
         return result
+
+    @staticmethod
+    def mouse(token):
+        if match := MOUSE.fullmatch(token):
+            button, x, y = map(int, match.groups()[:3])
+            if button == 0:
+                return Mouse("press" if match[4] == b"M" else "release", x, y)
+            if match[4] == b"M" and button in (64, 65):
+                return Mouse("wheelup" if button == 64 else "wheeldown", x, y)
+        return Mouse("cancel")
 
 
 class Screen:
     def __init__(self):
         self.previous = []
         self.size = None
-        self.accent = ""
 
     def draw(self, lines, width, height):
         output = []
         if self.size != (width, height):
+            output.append("\x1b[2J")
             self.previous = []
             self.size = (width, height)
         fitted = (lines + [""] * height)[:height]
         for index, line in enumerate(fitted):
             if index >= len(self.previous) or line != self.previous[index]:
                 output.append(f"\x1b[{index + 1};1H\x1b[2K{line}")
-                if index == 0:
-                    self.accent = ""
         self.previous = fitted
         return "".join(output)
-
-    def animate(self, phase):
-        width, _ = self.size
-        if width < 3:
-            return ""
-        if width >= 12:
-            shade = _UNREAD_SHADES[phase % len(_UNREAD_SHADES)]
-            accent = f"\x1b[1;12H\x1b[1;38;5;{shade}m·\x1b[0m"
-        else:
-            shade = _MARGIN_SHADES[phase % len(_MARGIN_SHADES)]
-            accent = f"\x1b[1;3H\x1b[48;5;{shade}m \x1b[0m"
-        if accent == self.accent:
-            return ""
-        self.accent = accent
-        return accent
-
-
-_MOTION_INTERVAL = 0.125
-_UNREAD_SHADES = (37, 43, 44, 45, 50, 45, 44, 43)
-_MARGIN_SHADES = (23, 24, 30, 31, 37, 31, 30, 24)
 
 
 @lru_cache(maxsize=4)
@@ -210,81 +257,168 @@ class Sidebar:
         self.rows = ()
         self.selected = None
         self.seen = set()
+        self.dismissed = []
         self.expanded = False
         self.offset = 0
+        self.list_offset = 0
+        self.follow_selection = True
+        self.hits = ()
+
+    def visible_rows(self):
+        hidden = set(self.dismissed)
+        return [row for row in self.rows if row.number not in hidden]
 
     def update(self, revision, rows):
         if revision != self.revision:
             self.__init__()
             self.revision = revision
+            _wrapped.cache_clear()
+        if rows == self.rows[::-1]:
+            return
         self.rows = rows[::-1]
         ids = {row.number for row in rows}
+        self.dismissed[:] = [number for number in self.dismissed if number in ids]
         self.seen.intersection_update(row.number for row in rows if row.answer)
-        if self.selected not in ids and rows:
-            self.selected = rows[-1].number
+        if self.selected not in ids:
+            visible = self.visible_rows()
+            self.selected = visible[0].number if visible else None
             self.expanded = False
             self.offset = 0
+            self.follow_selection = True
 
-    def key(self, key, page):
-        if not self.rows:
+    def key(self, key, page, target=None):
+        if key == "seen_all":
+            self.seen.update(row.number for row in self.rows if row.answer)
             return
-        index = next(i for i, row in enumerate(self.rows) if row.number == self.selected)
-        row = self.rows[index]
+        if key == "undo":
+            if self.dismissed:
+                self.selected = self.dismissed.pop()
+                self.expanded = False
+                self.follow_selection = True
+            return
+        rows = self.visible_rows()
+        if not rows:
+            return
+        if key in ("wheelup", "wheeldown"):
+            self.offset += -3 if key == "wheelup" else 3
+            self.follow_selection = False
+            return
+        number = self.selected if target is None else target
+        index = next((i for i, row in enumerate(rows) if row.number == number), None)
+        if index is None:
+            return
+        row = rows[index]
         if key == "m":
             if row.answer:
                 self.seen.add(row.number)
         elif key == "open":
-            self.expanded = not self.expanded
-            self.offset = 0
+            if self.expanded and self.selected == row.number:
+                self.expanded = False
+                self.offset = self.list_offset
+            else:
+                self.list_offset = self.offset
+                self.expanded = True
+                self.offset = 0
+            self.selected = row.number
+            self.follow_selection = True
             if row.answer and self.expanded:
                 self.seen.add(row.number)
+        elif key == "hide":
+            self.dismissed.append(row.number)
+            if self.expanded:
+                self.offset = self.list_offset
+            self.expanded = False
+            rows.pop(index)
+            self.selected = rows[min(index, len(rows) - 1)].number if rows else None
+            self.follow_selection = True
         elif not self.expanded and key in ("up", "down", "pageup", "pagedown"):
             shift = {"up": -1, "down": 1, "pageup": -max(1, page // 3),
                      "pagedown": max(1, page // 3)}[key]
-            self.selected = self.rows[max(0, min(len(self.rows) - 1, index + shift))].number
+            self.selected = rows[max(0, min(len(rows) - 1, index + shift))].number
+            self.follow_selection = True
         elif self.expanded:
             self.offset = max(0, self.offset + {
                 "up": -1, "down": 1, "pageup": -page, "pagedown": page,
             }.get(key, 0))
 
-    def render(self, width, height, *, styled=False):
-        unread = sum(bool(row.answer) and row.number not in self.seen for row in self.rows)
-        header = clip(f"My answers · {unread} unread", width)
-        hint = "↑↓ Scroll  e Close  Esc Codex" if self.expanded else "↑↓ Select  e Open  m Seen"
-        capacity = max(0, height - 2)
+    def hit(self, x, y):
+        if 1 <= y <= len(self.hits):
+            return next((hit for hit in self.hits[y - 1] if hit.first <= x <= hit.last), None)
+        return None
+
+    @staticmethod
+    def heading(title, width, number):
+        open_hit = Hit(1, width, "open", number)
+        if width < 15:
+            return clip(title, width), (open_hit,)
+        label = "[Hide]"
+        title = clip(title, width - len(label) - 1)
+        return (title + " " * (width - cell_width(title) - len(label)) + label,
+                (Hit(width - len(label) + 1, width, "hide", number), open_hit))
+
+    def list_lines(self, rows, width, capacity, styled):
+        index = next(i for i, row in enumerate(rows) if row.number == self.selected)
+        start = index * 3
+        if self.follow_selection and capacity:
+            self.offset = min(start, max(self.offset, start + min(2, capacity) - capacity))
+        self.offset = max(0, min(self.offset, len(rows) * 3 - capacity))
+        if capacity and (start + 1 < self.offset or start >= self.offset + capacity):
+            self.selected = rows[min(len(rows) - 1, (self.offset + 1) // 3)].number
         body = []
-        start = end = 0
-        for row in self.rows:
+        for row in rows:
             selected = row.number == self.selected
-            if self.expanded and not selected:
-                continue
+            question = " ".join(row.question[:256].split())
             answer = row.answer or "Waiting for Codex to answer"
-            if self.expanded:
-                body.extend(("Question", *_wrapped(row.question, width), "",
-                             "Answer", *_wrapped(answer, width)))
-            else:
-                position = len(body)
-                question = " ".join(row.question[:256].split())
-                preview = " ".join(answer[:256].split())
-                marker = "●" if row.answer and row.number not in self.seen else " "
-                title = clip(f"{'›' if selected else ' '} {marker} {question}", width)
-                if selected and styled:
-                    title = f"\x1b[7m{title}\x1b[0m"
-                body.extend((title, clip("    " + preview, width), ""))
-                if selected:
-                    start, end = position, position + 2
-        if not body:
-            body.extend(wrap("Waiting for answers from Codex.", width))
-        if end > self.offset + capacity:
-            self.offset = end - capacity
-        if start < self.offset and not self.expanded:
-            self.offset = start
-        self.offset = max(0, min(self.offset, len(body) - capacity))
-        visible = body[self.offset:self.offset + capacity]
-        visible += [""] * (capacity - len(visible))
+            preview = " ".join(answer[:256].split())
+            marker = "●" if row.answer and row.number not in self.seen else " "
+            title, hits = self.heading(f"{'›' if selected else ' '} {marker} {question}",
+                                       width, row.number)
+            if selected and styled:
+                title = f"\x1b[7m{title}\x1b[0m"
+            body.extend(((title, hits), (clip("    " + preview, width),
+                                         (Hit(1, width, "open", row.number),)), ("", ())))
+        return body
+
+    def render(self, width, height, *, styled=False, phase=None):
+        rows = self.visible_rows()
+        unread = sum(bool(row.answer) and row.number not in self.seen for row in rows)
+        header = clip(f"My answers · {unread} unread", width)
+        hint = "e Close  Esc Codex" if self.expanded else "e Open  d Hide  Esc Codex"
+        capacity = max(0, height - 2)
+        if self.expanded:
+            row = next(row for row in rows if row.number == self.selected)
+            answer = row.answer or "Waiting for Codex to answer"
+            click = (Hit(1, width, "open", row.number),)
+            detail = (*_wrapped(row.question, width), "", "Answer", *_wrapped(answer, width))
+            self.offset = max(0, min(self.offset, len(detail) + 1 - capacity))
+            start = max(0, self.offset - 1)
+            end = max(0, self.offset + capacity - 1)
+            visible = [(line, click) for line in detail[start:end]]
+            if not self.offset and capacity:
+                visible.insert(0, self.heading("Question", width, row.number))
+        elif rows:
+            body = self.list_lines(rows, width, capacity, styled)
+            visible = body[self.offset:self.offset + capacity]
+        else:
+            message = "All answers hidden." if self.dismissed else "Waiting for answers from Codex."
+            visible = [(line, ()) for line in wrap(message, width)[:capacity]]
+        visible += [("", ())] * (capacity - len(visible))
+        footer = ""
+        controls = []
+        for label, action, available in (("[Undo]", "undo", self.dismissed),
+                                          ("[Seen all]", "seen_all", self.rows)):
+            if available and len(footer) + len(label) <= width:
+                controls.append(Hit(len(footer) + 1, len(footer) + len(label), action))
+                footer += label + " "
+        hint = next((text for text in (hint, "Esc Codex", "Esc")
+                     if len(footer) + cell_width(text) <= width), "")
+        footer = (footer + hint).rstrip()
         if styled:
-            header = f"\x1b[1;36m{header}\x1b[0m"
-        return [header, *visible, clip(hint, width)][:height]
+            color = "36" if phase is None or not unread else f"38;5;{ACCENT_COLORS[phase]}"
+            header = f"\x1b[1;{color}m{header}\x1b[0m"
+        frame = [(header, ()), *visible, (footer, tuple(controls))][:height]
+        self.hits = tuple(hits for _, hits in frame)
+        return [line for line, _ in frame]
 
 
 def demo():
@@ -314,15 +448,13 @@ def run(tmux, main):
     side, screen, keys = Sidebar(), Screen(), Keys()
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
+    next_poll = 0
     motion = os.environ.get("CODEX_DECK_MOTION") != "0"
-    next_poll = next_motion = 0
-    phase = 0
-    snapshot = None
-    redraw = True
+    pressed = None
     try:
         # Keep keystrokes local, including Ctrl+C while the sidebar has focus.
         tty.setraw(fd)
-        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h")
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[?1002h\x1b[?1006h")
         sys.stdout.flush()
         while True:
             tick = time.monotonic()
@@ -334,46 +466,55 @@ def run(tmux, main):
                         revision, rows = reader.snapshot("")
                 except (OSError, SubprocessError):
                     revision, rows = reader.snapshot("")
-                if (revision, rows) != snapshot:
-                    snapshot = revision, rows
-                    side.update(revision, rows)
-                    redraw = True
+                side.update(revision, rows)
                 next_poll = time.monotonic() + 0.5
             size = os.get_terminal_size(sys.stdout.fileno())
             width, height = max(1, size.columns), max(1, size.lines)
-            update = ""
-            if redraw or screen.size != (width, height):
-                update = screen.draw(side.render(width, height, styled=True), width, height)
-                redraw = False
-            tick = time.monotonic()
-            due = motion and tick >= next_motion
-            if due:
-                phase = int(tick / _MOTION_INTERVAL)
-                next_motion = tick + _MOTION_INTERVAL
-            if motion and (due or update):
-                active = bool(side.rows and not side.rows[0].answer)
-                update += screen.animate(phase * (2 if active else 1))
-            if update:
+            phase = int(tick / MOTION_INTERVAL) if motion else None
+            accent = phase % len(ACCENT_COLORS) if phase is not None else None
+            frame = side.render(width, height, styled=True, phase=accent)
+            if update := screen.draw(frame, width, height):
                 sys.stdout.write(update)
                 sys.stdout.flush()
-            wake = min(next_poll, next_motion) if motion and width >= 3 else next_poll
-            if keys.pending and not keys.pasting:
+            wake = next_poll
+            if phase is not None:
+                wake = min(wake, (phase + 1) * MOTION_INTERVAL)
+            if keys.deadline is not None:
                 wake = min(wake, keys.deadline)
             ready, _, _ = select.select([fd], [], [], max(0, wake - time.monotonic()))
             incoming = os.read(fd, 4096) if ready else b""
             if ready and not incoming:
                 break
+            page = max(1, height - 2)
+            redraw = False
             for key in keys.feed(incoming, time.monotonic()):
+                if isinstance(key, Mouse):
+                    live_size = os.get_terminal_size(sys.stdout.fileno())
+                    inside = (0 < key.x <= width and 0 < key.y <= height and live_size == size)
+                    hit = side.hit(key.x, key.y) if inside and not redraw else None
+                    position = (side.revision, size, key.y, hit) if hit else None
+                    if key.kind == "press":
+                        pressed = position
+                        continue
+                    if key.kind == "release" and position is not None and pressed == position:
+                        side.key(hit.action, page, hit.target)
+                        redraw = True
+                    elif inside and key.kind in ("wheelup", "wheeldown"):
+                        side.key(key.kind, page)
+                        redraw = True
+                    pressed = None
+                    continue
+                pressed = None
                 if key == "escape":
                     tmux.call("select-pane", "-t", main)
-                else:
-                    side.key(key, max(1, height - 2))
-                    redraw = True
+                    break
+                side.key(key, page)
+                redraw = True
     except (OSError, SubprocessError, KeyboardInterrupt):
         pass
     finally:
         reader.close()
         termios.tcsetattr(fd, termios.TCSANOW, saved)
-        sys.stdout.write("\x1b[0m\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l")
+        sys.stdout.write("\x1b[0m\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
     return 0

@@ -1,33 +1,54 @@
 import io
 import os
+import re
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from codex_my_answers import sidebar
 
+STYLE = re.compile(r"\x1b\[[0-9;]*m")
+HEADER = "\x1b[1;1H\x1b[2K"
+
 
 class MotionTests(unittest.TestCase):
-    def test_idle_accent_is_confined_to_unread_separator(self):
+    def test_idle_accent_is_confined_to_unread_header(self):
         side = sidebar.Sidebar()
         side.update(1, (sidebar.Answer(1, "A wide 🗺️ question", "e\u0301 and 🧭"),))
-        for width, cell in ((20, "\x1b[1;12H"), (9, "\x1b[1;3H")):
-            original = side.render(width, 5, styled=True)
-            screen = sidebar.Screen()
-            screen.draw(original, width, 5)
-            first = screen.animate(0)
-            self.assertTrue(first.startswith(cell))
-            self.assertEqual(screen.animate(0), "")
-            self.assertNotEqual(first, screen.animate(2))
-            self.assertEqual(screen.previous, original)
-            self.assertEqual(screen.draw(original, width, 5), "")
+        for width in (20, 9):
+            with self.subTest(width=width):
+                original = side.render(width, 5, styled=True)
+                hits = side.hits
+                screen = sidebar.Screen()
+                screen.draw(original, width, 5)
+                updates = []
+                for phase in range(len(sidebar.ACCENT_COLORS)):
+                    frame = side.render(width, 5, styled=True, phase=phase)
+                    self.assertEqual(frame[1:], original[1:])
+                    self.assertEqual(STYLE.sub("", frame[0]), STYLE.sub("", original[0]))
+                    self.assertTrue(all(sidebar.cell_width(STYLE.sub("", line)) <= width
+                                        for line in frame))
+                    self.assertEqual(side.hits, hits)
+                    self.assertEqual(len(frame), 5)
+                    update = screen.draw(frame, width, 5)
+                    self.assertEqual(update, HEADER + frame[0])
+                    updates.append(update)
+                    self.assertEqual(screen.previous, frame)
+                    self.assertEqual(screen.draw(frame, width, 5), "")
+                self.assertGreaterEqual(len(set(updates)), 3)
+
+        side.key("m", 3)
+        seen = side.render(24, 5, styled=True)
+        self.assertIn("0 unread", seen[0])
+        for phase in range(len(sidebar.ACCENT_COLORS)):
+            self.assertEqual(side.render(24, 5, styled=True, phase=phase), seen)
 
     def test_motion_interleaves_with_split_arrow_and_escape(self):
         for enabled in (True, False):
             with self.subTest(enabled=enabled):
                 tick = 0.0
-                writes, focus = [], []
-                inputs = [(0.0625, b"\x1b"), (0.09375, b"[B"), (0.3125, b"\x1b"), (1.0625, b"")]
+                writes, focus, polls = [], [], []
+                inputs = [(0.0625, b"\x1b"), (0.09375, b"[B"), (0.3125, b"\x1b"), (2.0625, b"")]
 
                 def wait(fds, _, __, delay):
                     nonlocal tick
@@ -42,11 +63,15 @@ class MotionTests(unittest.TestCase):
                         focus.append(tick)
                     return "pane"
 
+                def snapshot(title):
+                    polls.append((tick, title))
+                    return 1, (sidebar.Answer(1, "First", "One"),
+                               sidebar.Answer(2, "Second", "Two"))
+
                 side = sidebar.Sidebar()
-                side.render = Mock(wraps=side.render)
+                side.key = Mock(wraps=side.key)
                 reader, tmux = Mock(), Mock()
-                reader.snapshot.return_value = (1, (sidebar.Answer(1, "First", "One"),
-                                                    sidebar.Answer(2, "Second", "Two")))
+                reader.snapshot.side_effect = snapshot
                 tmux.call.side_effect = call
                 stdout = Mock(spec=io.TextIOBase)
                 stdout.write.side_effect = lambda value: writes.append((tick, value))
@@ -60,15 +85,22 @@ class MotionTests(unittest.TestCase):
                                     select=SimpleNamespace(select=wait), termios=Mock(), tty=Mock(),
                                     Reader=Mock(return_value=reader), Sidebar=Mock(return_value=side)):
                     self.assertEqual(sidebar.run(tmux, "%1"), 0)
-                self.assertEqual(reader.snapshot.call_count, 3)
-                self.assertEqual(side.render.call_count, 2)
+                self.assertEqual(polls, [(n / 2, "pane") for n in range(5)])
+                reader.close.assert_called_once()
+                side.key.assert_called_once_with("down", 6)
                 self.assertEqual(side.selected, 1)
                 self.assertEqual(focus, [0.3125 + 0.045])
                 self.assertTrue(any(when == 0.09375 and "› ● First" in output for when, output in writes))
-                self.assertTrue(all("\x1b[2J" not in output for _, output in writes))
-                accents = [when for when, output in writes if "\x1b[1;12H" in output]
+                self.assertEqual(sum(output.count("\x1b[2J") for _, output in writes), 1)
+                headers = [(when, output) for when, output in writes if HEADER in output]
+                self.assertEqual(headers[0][0], 0)
                 if enabled:
-                    self.assertGreaterEqual(len(accents), 7)
-                    self.assertTrue(all(b - a >= 0.125 for a, b in zip(accents, accents[1:])))
+                    self.assertEqual(len(headers), 6)
+                    for (when, output), phase in zip(headers[1:], (1, 2, 3, 4, 6)):
+                        self.assertAlmostEqual(when, phase * sidebar.MOTION_INTERVAL)
+                        self.assertEqual(STYLE.sub("", output), HEADER +
+                                         "My answers · 2 unread")
+                    self.assertGreaterEqual(len({output for _, output in headers[1:]}), 3)
                 else:
-                    self.assertEqual(accents, [])
+                    self.assertEqual(len(headers), 1)
+                    self.assertIn("\x1b[1;36mMy answers · 2 unread", headers[0][1])

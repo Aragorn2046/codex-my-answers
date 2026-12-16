@@ -9,7 +9,7 @@ import uuid
 
 from codex_my_answers import launch
 from codex_my_answers.session import Answer, Reader, Turns, title_pin
-from codex_my_answers.sidebar import Keys, Sidebar, cell_width, demo
+from codex_my_answers.sidebar import Keys, Mouse, Sidebar, cell_width, demo, run
 
 
 def entry(kind, **payload):
@@ -154,6 +154,100 @@ class SidebarTests(unittest.TestCase):
         self.assertEqual(keys.feed(b"\x1b", 3), [])
         self.assertEqual(keys.feed(b"", 3.06), ["escape"])
 
+    def test_mouse_reports_and_pasted_controls(self):
+        keys = Keys()
+        self.assertEqual(keys.feed(b"\x1b[<0;22;", 1), [])
+        self.assertEqual(keys.feed(b"4M\x1b[<0;22;4m\x1b[<65;4;3M", 1.1),
+                         [Mouse("press", 22, 4), Mouse("release", 22, 4),
+                          Mouse("wheeldown", 4, 3)])
+        self.assertEqual(keys.feed(b"\x1b[<32;22;4M\x1b[<64;4;3M", 2),
+                         [Mouse("cancel"), Mouse("wheelup", 4, 3)])
+        self.assertEqual(keys.feed(b"\x1b[200~duM\x1b[<0;22;4M\x1b[201~duM", 3),
+                         ["hide", "undo", "seen_all"])
+
+    def test_dismiss_undo_and_seen_state_follow_the_pinned_revision(self):
+        side = Sidebar()
+        rows = (Answer(1, "First?", "Yes"), Answer(2, "Second?", "No"), Answer(3, "Third?"))
+        side.update(1, rows)
+        self.assertIn("2 unread", side.render(38, 12)[0])
+        side.key("hide", 10, 2)
+        side.key("hide", 10, 3)
+        side.update(1, rows)
+        self.assertIn("1 unread", side.render(38, 12)[0])
+        self.assertEqual([row.number for row in side.visible_rows()], [1])
+        side.key("seen_all", 10)
+        side.key("undo", 10)
+        self.assertEqual(side.selected, 3)
+        side.key("undo", 10)
+        self.assertEqual(side.selected, 2)
+        self.assertIn("0 unread", side.render(38, 12)[0])
+        side.update(1, (*rows[:2], Answer(3, "Third?", "Yes")))
+        self.assertIn("1 unread", side.render(38, 12)[0])
+        side.key("hide", 10)
+        side.update(2, rows)
+        self.assertIn("2 unread", side.render(38, 12)[0])
+        self.assertEqual(len(side.visible_rows()), 3)
+
+    def test_wheel_scrolls_list_and_detail_and_keeps_hit_targets_in_view(self):
+        side = Sidebar()
+        side.update(1, tuple(Answer(n, f"Question {n}?", "Line\n" * 20) for n in range(1, 7)))
+        side.render(32, 7)
+        self.assertEqual(side.hit(1, 2).target, 6)
+        side.key("wheeldown", 5)
+        frame = side.render(32, 7)
+        self.assertEqual(side.offset, 3)
+        self.assertIn("Question 5?", frame[1])
+        self.assertEqual(side.hit(32, 2).action, "hide")
+        self.assertEqual(side.hit(1, 3).target, 5)
+        side.key("open", 5, 5)
+        self.assertIn("Question 5?", side.render(32, 7)[2])
+        side.key("wheeldown", 5)
+        self.assertEqual(side.render(32, 7)[1], "Answer")
+        side.key("open", 5, 5)
+        self.assertIn("Question 5?", side.render(32, 7)[1])
+
+    def test_terminal_mouse_hides_and_undoes_and_escape_returns_focus(self):
+        incoming = (
+            b"\x1b[<0;32;2m",                     # Release without a press.
+            b"\x1b[<0;32;2M\x1b[<0;32;2m",       # Hide.
+            b"\x1b[<0;2;8M\x1b[<0;2;8m",         # Undo.
+            b"\x1b[<0;2;2M\x1b[<0;2;2m",         # Expand.
+            b"\x1b", b"",                        # Esc, then terminal EOF.
+        )
+        tmux = Mock()
+        tmux.call.return_value = "synthetic title"
+        stdin, stdout = Mock(), Mock()
+        stdin.fileno.return_value = 7
+        stdout.fileno.return_value = 8
+        with (patch.dict(os.environ, {"CODEX_DECK_MOTION": "0"}),
+              patch("codex_my_answers.sidebar.Reader") as reader,
+              patch("sys.stdin", stdin), patch("sys.stdout", stdout),
+              patch("termios.tcgetattr"), patch("termios.tcsetattr"), patch("tty.setraw"),
+              patch("os.get_terminal_size", return_value=os.terminal_size((32, 8))),
+              patch("time.monotonic", side_effect=iter(range(100))),
+              patch("select.select", side_effect=[([7], [], [])] * 5 + [([], [], []), ([7], [], [])]),
+              patch("os.read", side_effect=incoming)):
+            reader.return_value.snapshot.return_value = (1, (Answer(1, "A question?", "An answer."),))
+            self.assertEqual(run(tmux, "%0"), 0)
+        screen = "".join(call.args[0] for call in stdout.write.call_args_list)
+        self.assertIn("All answers hidden.", screen)
+        self.assertIn("[Undo]", screen)
+        self.assertIn("Question", screen)
+        self.assertNotIn("\x1b[1;38;5;", screen)
+        self.assertIn("\x1b[?1006h", screen)
+        self.assertIn("\x1b[?1006l", screen)
+        tmux.call.assert_any_call("select-pane", "-t", "%0")
+
+    def test_animation_only_changes_the_accent(self):
+        side = Sidebar()
+        side.update(1, (Answer(1, "Question?", "Answer."),))
+        first = side.render(32, 8, styled=True, phase=0)
+        hits = side.hits
+        second = side.render(32, 8, styled=True, phase=2)
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual(first[1:], second[1:])
+        self.assertEqual(hits, side.hits)
+
     def test_demo_uses_sidebar_and_fits(self):
         rendered = demo()
         self.assertIn("2 unread", rendered)
@@ -196,6 +290,26 @@ class LaunchTests(unittest.TestCase):
               patch("sys.stderr", new=io.StringIO())):
             self.assertEqual(launch.main(["resume", "--last"]), 126)
         self.assertEqual(execute.call_args.args[1][1:], ["resume", "--last"])
+
+    def test_interactive_resume_passes_literal_arguments_to_private_socket_launcher(self):
+        args = ["resume", "00000000-0000-4000-8000-000000000001", "A '$note'\nwith `marks`"]
+
+        def verify(tmux, size, command):
+            self.assertEqual(size, os.terminal_size((100, 30)))
+            self.assertEqual(command[-len(args):], args)
+            self.assertEqual(tmux.directory.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(tmux.command[1:3], ["-S", str(tmux.directory / "tm")])
+            self.assertNotIn(args[-1], tmux.helper_args("pane"))
+            return 0
+
+        with (patch.dict(os.environ, {"TMPDIR": tempfile.gettempdir()}, clear=True),
+              patch("shutil.which", side_effect=lambda name: name if name != "codex-my-answers" else None),
+              patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+              patch("sys.stdout.fileno", return_value=8),
+              patch("os.get_terminal_size", return_value=os.terminal_size((100, 30))),
+              patch("signal.signal"), patch.object(launch, "serve", side_effect=verify) as serve):
+            self.assertEqual(launch.main(args), 0)
+        serve.assert_called_once()
 
     def test_toggle_preserves_sidebar_and_returns_focus_to_codex(self):
         tmux = Mock()

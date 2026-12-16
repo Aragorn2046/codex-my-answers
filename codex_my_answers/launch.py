@@ -50,7 +50,9 @@ HELP = """usage: codex-my-answers [CODEX OPTIONS] [PROMPT]
 
 Open the My answers sidebar beside your installed Codex CLI.
 F7 focuses the sidebar. F9 toggles it. Esc returns focus to Codex.
-Use j/k or arrows to select and scroll, Enter/e to expand, and m to mark seen.
+Click an answer or press Enter/e to expand it. Scroll with the wheel or arrow keys.
+Use d to hide an answer, u to undo, m to mark one seen, and M to mark all seen.
+Set CODEX_DECK_MOTION=0 to use static accents.
 Set CODEX_MY_ANSWERS=0 to launch the native CLI without a sidebar.
 Noninteractive commands run directly in Codex.
 """
