@@ -75,6 +75,11 @@ def clip(value, limit):
     return "".join(kept)
 
 
+def divider(width, styled):
+    line = "─" * width if width >= 8 else ""
+    return f"\x1b[38;5;244m{line}\x1b[0m" if line and styled else line
+
+
 def wrap(value, limit):
     """Wrap words and split long runs at display-cell boundaries."""
     if limit < 1:
@@ -365,31 +370,46 @@ class Sidebar:
         if capacity and (start + 1 < self.offset or start >= self.offset + capacity):
             self.selected = rows[min(len(rows) - 1, (self.offset + 1) // 3)].number
         body = []
+        rule = divider(width, styled)
         for row in rows:
             selected = row.number == self.selected
             question = " ".join(row.question[:256].split())
             answer = row.answer or "Waiting for Codex to answer"
             preview = " ".join(answer[:256].split())
-            marker = "●" if row.answer and row.number not in self.seen else " "
+            if not row.answer:
+                marker, color = "?", 221
+            elif row.number in self.seen:
+                marker, color = "○", 250
+            else:
+                marker, color = "●", 81
             title, hits = self.heading(f"{'›' if selected else ' '} {marker} {question}",
                                        width, row.number)
             if selected and styled:
-                title = f"\x1b[7m{title}\x1b[0m"
+                title = f"\x1b[7;38;5;{color}m{title}\x1b[0m"
+            elif styled and width >= 3:
+                title = f"{title[:2]}\x1b[38;5;{color}m{marker}\x1b[0m{title[3:]}"
             body.extend(((title, hits), (clip("    " + preview, width),
-                                         (Hit(1, width, "open", row.number),)), ("", ())))
+                                         (Hit(1, width, "open", row.number),)), (rule, ())))
         return body
 
     def render(self, width, height, *, styled=False, phase=None):
         rows = self.visible_rows()
         unread = sum(bool(row.answer) and row.number not in self.seen for row in rows)
-        header = clip(f"My answers · {unread} unread", width)
+        title = clip("My answers", width)
+        unread_label = clip(f" · {unread} unread", width - cell_width(title))
+        header = title + unread_label
+        waiting = sum(not row.answer for row in rows)
+        counter = f" · {waiting} waiting" if waiting else ""
+        if cell_width(header + counter) > width:
+            counter = ""
         hint = "e Close  Esc Codex" if self.expanded else "e Open  d Hide  Esc Codex"
         capacity = max(0, height - 2)
         if self.expanded:
             row = next(row for row in rows if row.number == self.selected)
             answer = row.answer or "Waiting for Codex to answer"
             click = (Hit(1, width, "open", row.number),)
-            detail = (*_wrapped(row.question, width), "", "Answer", *_wrapped(answer, width))
+            detail = (*_wrapped(row.question, width), divider(width, styled),
+                      "Answer", *_wrapped(answer, width))
             self.offset = max(0, min(self.offset, len(detail) + 1 - capacity))
             start = max(0, self.offset - 1)
             end = max(0, self.offset + capacity - 1)
@@ -414,9 +434,16 @@ class Sidebar:
                      if len(footer) + cell_width(text) <= width), "")
         footer = (footer + hint).rstrip()
         if styled:
-            color = "36" if phase is None or not unread else f"38;5;{ACCENT_COLORS[phase]}"
-            header = f"\x1b[1;{color}m{header}\x1b[0m"
-        frame = [(header, ()), *visible, (footer, tuple(controls))][:height]
+            if phase is not None and unread:
+                header = f"\x1b[1;38;5;{ACCENT_COLORS[phase]}m{title}\x1b[0m"
+                if unread_label:
+                    header += f"\x1b[1;36m{unread_label}\x1b[0m"
+            else:
+                color = "36" if unread else "37"
+                header = f"\x1b[1;{color}m{header}\x1b[0m"
+            if counter:
+                counter = f"\x1b[38;5;221m{counter}\x1b[0m"
+        frame = [(header + counter, ()), *visible, (footer, tuple(controls))][:height]
         self.hits = tuple(hits for _, hits in frame)
         return [line for line, _ in frame]
 
@@ -424,13 +451,14 @@ class Sidebar:
 def demo():
     side = Sidebar()
     side.update(1, (
-        Answer(1, "Why do shadows change length?",
+        Answer(1, "What makes a sundial work?"),
+        Answer(2, "Why do shadows change length?",
                "When the Sun is low, an object casts a longer shadow."),
-        Answer(2, "Why does a prism split white light?",
+        Answer(3, "Why does a prism split white light?",
                "Each color bends by a slightly different amount.\n\n"
                "The colors spread out as they leave the prism."),
     ))
-    preview = side.render(46, 9)
+    preview = side.render(46, 11)
     side.key("open", 8)
     detail = side.render(46, 11)
     return "\n".join(preview + [""] + detail).rstrip()

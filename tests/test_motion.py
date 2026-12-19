@@ -12,6 +12,34 @@ HEADER = "\x1b[1;1H\x1b[2K"
 
 
 class MotionTests(unittest.TestCase):
+    def test_status_colors_and_dividers_keep_cell_and_hit_positions(self):
+        side = sidebar.Sidebar()
+        side.update(1, (
+            sidebar.Answer(1, "Read e\u0301", "Yes"),
+            sidebar.Answer(2, "Waiting 山 👩‍💻?"),
+            sidebar.Answer(3, "Unread 🧭?", "Yes"),
+        ))
+        side.key("m", 10, 1)
+        for width in (1, 12, 38):
+            with self.subTest(width=width):
+                plain = side.render(width, 12)
+                hits = side.hits
+                styled = side.render(width, 12, styled=True)
+                self.assertEqual(plain, [STYLE.sub("", line) for line in styled])
+                self.assertTrue(all(sidebar.cell_width(line) <= width for line in plain))
+                self.assertEqual(side.hits, hits)
+        self.assertIn("1 unread · 1 waiting", plain[0])
+        self.assertIn("\x1b[7;38;5;81m› ● Unread", styled[1])
+        self.assertIn("\x1b[38;5;221m?\x1b[0m Waiting", styled[4])
+        self.assertIn("\x1b[38;5;250m○\x1b[0m Read", styled[7])
+        self.assertIn("──", styled[3])
+        self.assertIsNone(side.hit(1, 4))
+        self.assertEqual(side.hit(38, 5).action, "hide")
+        for phase in range(len(sidebar.ACCENT_COLORS)):
+            frame = side.render(38, 12, styled=True, phase=phase)
+            self.assertIn("\x1b[1;36m · 1 unread\x1b[0m", frame[0])
+            self.assertEqual(frame[1:], styled[1:])
+
     def test_idle_accent_is_confined_to_unread_header(self):
         side = sidebar.Sidebar()
         side.update(1, (sidebar.Answer(1, "A wide 🗺️ question", "e\u0301 and 🧭"),))

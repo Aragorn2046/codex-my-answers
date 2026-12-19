@@ -5,25 +5,39 @@ A Codex CLI sidebar for reviewing questions, replies and unread answers in the c
 Find an answer without scrolling past every command in a long terminal session. Expand a question to read its reply while keeping the prompt open.
 
 ```text
-My answers · 1 unread
-Question
-Why does a prism split white light?
+My answers · 2 unread · 1 waiting
+› ● Why does a prism split white light? [Hide]
+    Each color bends by a slightly different a
+──────────────────────────────────────────────
+  ● Why do shadows change length?       [Hide]
+    When the Sun is low, an object casts a lon
+──────────────────────────────────────────────
+  ? What makes a sundial work?          [Hide]
+    Waiting for Codex to answer
+──────────────────────────────────────────────
+[Seen all] e Open  d Hide  Esc Codex
 
+My answers · 1 unread · 1 waiting
+Question                                [Hide]
+Why does a prism split white light?
+──────────────────────────────────────────────
 Answer
 Each color bends by a slightly different
 amount.
 
 The colors spread out as they leave the prism.
 
-↑↓ Scroll  e Close  Esc Codex
+[Seen all] e Close  Esc Codex
 ```
+
+My Answers separates unread replies from questions still waiting for an answer. Colored markers and dividers make long lists easier to scan.
 
 ## Install the terminal tool
 
 Use Python 3.11 or later, modern tmux and a signed-in Codex CLI on macOS or Linux. Install with [pipx](https://pipx.pypa.io/) from the tagged source.
 
 ```sh
-pipx install git+https://github.com/Aragorn2046/codex-my-answers.git@v0.2.0
+pipx install git+https://github.com/Aragorn2046/codex-my-answers.git@v0.3.0
 codex-my-answers --demo
 codex-my-answers
 ```
